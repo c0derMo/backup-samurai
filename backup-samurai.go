@@ -104,9 +104,13 @@ func main() {
 			}
 			if baseCfg.CronSchedule != "" {
 				if !scheduler.ShouldRunAgain(baseCfg.CronSchedule, n.String()) {
-					log.Warn().Msgf("Last execution of %s is too short ago, according to handler cron schedule. Skipping handler.", n.String())
-					skippedSteps = append(skippedSteps, n.String())
-					continue
+					if flags.ForceExecution {
+						log.Info().Msgf("Last execution of %s is too short ago, according to handler cron schedule, but we're forcing the execution.", n.String())
+					} else {
+						log.Warn().Msgf("Last execution of %s is too short ago, according to handler cron schedule. Skipping handler.", n.String())
+						skippedSteps = append(skippedSteps, n.String())
+						continue
+					}
 				}
 			}
 			if baseCfg.Skip {
