@@ -7,6 +7,7 @@ import (
 	"c0dermo/backup-samurai/notifiers"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -20,6 +21,7 @@ type CliFlags struct {
 	ConfigFile     string
 	LogTarget      string
 	NoUpdateCheck  bool
+	Handlers       []string
 }
 
 func buildFlags() CliFlags {
@@ -29,6 +31,7 @@ func buildFlags() CliFlags {
 		ConfigFile:     "./config.toml",
 		LogTarget:      "-",
 		NoUpdateCheck:  false,
+		Handlers:       []string{},
 	}
 
 	flag.Usage = func() {
@@ -42,6 +45,7 @@ func buildFlags() CliFlags {
 	flag.BoolVarP(&flags.ForceExecution, "force-execution", "f", false, "force execution, even if cron schedule is too recent")
 	flag.StringVarP(&flags.ConfigFile, "config", "c", "./config.toml", "path to config file")
 	flag.StringVarP(&flags.LogTarget, "log-file", "l", "-", "file to log to. use - to log to stdout")
+	flag.StringSliceVar(&flags.Handlers, "handler", []string{}, "handlers to run. keep empty to run every handler")
 
 	flag.Parse()
 
@@ -95,7 +99,22 @@ func main() {
 	var skippedSteps []string
 	var ignoredFails []string
 
+	if len(flags.Handlers) != 0 {
+		log.Debug().Strs("handlers", flags.Handlers).Msg("Only running handlers:")
+	}
+
 	for _, n := range meta.Keys() {
+		if strings.Count(n.String(), ".") == 2 && len(flags.Handlers) != 0 {
+			var name = strings.Split(n.String(), ".")[2]
+			if !slices.Contains(flags.Handlers, name) {
+				log.Warn().Str("name", name).Msg("Skipping handler")
+				skippedSteps = append(skippedSteps, n.String())
+				continue
+			} else {
+				log.Debug().Str("name", name).Msg("Handler explicitly named, executing.")
+			}
+		}
+
 		if strings.HasPrefix(n.String(), "handler.") && strings.Count(n.String(), ".") == 2 {
 			log.Info().Msgf("Beginning execution of handler %s", n.String())
 			handler, baseCfg := handlers.GetConfigByKey(&tomlConf.Handler, n.String())
