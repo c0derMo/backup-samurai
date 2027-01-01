@@ -49,6 +49,7 @@ jobs:
           mkdir -p dist
           GOOS=${{ matrix.goos }} \
           GOARCH=amd64 \
+          CGO_ENABLED=0 \
           go build \
             -ldflags "\
               -X 'c0dermo/backup-samurai/lib.Version=$VERSION' \
