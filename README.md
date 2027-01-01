@@ -49,6 +49,7 @@ binary = ""            # custom restic binary
 
 [handler.restic.name.backup]
 run_backup = true      # if true, run `restic backup`
+show_progress = true   # if true, report backup progress roughly every 10 seconds
 include = [""]         # files to include
 exclude = [""]         # files to exclude
 

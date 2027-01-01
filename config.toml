@@ -13,6 +13,7 @@ run_check = true
 binary = "./restic"
 [handler.restic.a.backup]
 run_backup = true
+show_progress = true
 include = [
     "./config",
     "./handlers"

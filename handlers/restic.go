@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/rs/zerolog"
@@ -26,7 +29,58 @@ func NewResticHandler(config config.SamuariResticHandler, logger zerolog.Logger)
 	return &handler
 }
 
-type ResticBackupSummaryMessage struct {
+type resticJsonMessage struct {
+	MessageType string `json:"message_type"`
+}
+
+type resticExitErrorMessage struct {
+	resticJsonMessage
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func isResticMessageType(line string, messageType string) bool {
+	var jsonMessage resticJsonMessage
+	err := json.Unmarshal([]byte(line), &jsonMessage)
+	if err != nil {
+		return false
+	}
+	return jsonMessage.MessageType == messageType
+}
+
+func parseResticExitError(line string) (error, resticExitErrorMessage) {
+	var exitErrorMsg resticExitErrorMessage
+	err := json.Unmarshal([]byte(line), &exitErrorMsg)
+	if err != nil && exitErrorMsg.MessageType != "exit_error" {
+		return errors.New("message is not of type exit_error"), resticExitErrorMessage{}
+	}
+	return err, exitErrorMsg
+}
+
+type resticBackupStatusMessage struct {
+	resticJsonMessage
+	SecondsElapsed   uint64   `json:"seconds_elapsed"`
+	SecondsRemaining uint64   `json:"seconds_remaining"`
+	PercentDone      float64  `json:"percent_done"`
+	TotalFiles       uint64   `json:"total_files"`
+	FilesDone        uint64   `json:"files_done"`
+	TotalBytes       uint64   `json:"total_bytes"`
+	BytesDone        uint64   `json:"bytes_done"`
+	ErrorCount       uint64   `json:"error_count"`
+	CurrentFiles     []string `json:"current_files"`
+}
+
+type resticBackupErrorMessage struct {
+	resticJsonMessage
+	Error struct {
+		Message string `json:"message"`
+	} `json:"error"`
+	During string `json:"during"`
+	Item   string `json:"item"`
+}
+
+type resticBackupSummaryMessage struct {
+	resticJsonMessage
 	FilesNew            int     `json:"files_new"`
 	FilesChanged        int     `json:"files_changed"`
 	FilesUnmodified     int     `json:"files_unmodified"`
@@ -40,13 +94,34 @@ type ResticBackupSummaryMessage struct {
 	TimeTaken           float64 `json:"total_duration"`
 }
 
-func ParseResticBackupSummary(summaryLine string) (error, ResticBackupSummaryMessage) {
-	var backupMsg ResticBackupSummaryMessage
+func parseResticBackupSummary(summaryLine string) (error, resticBackupSummaryMessage) {
+	var backupMsg resticBackupSummaryMessage
 	err := json.Unmarshal([]byte(summaryLine), &backupMsg)
+	if err != nil && backupMsg.MessageType != "summary" {
+		return errors.New("message is not of type summary"), resticBackupSummaryMessage{}
+	}
 	return err, backupMsg
 }
 
-func FormatResticBackupSummary(backupMsg ResticBackupSummaryMessage) []string {
+func parseResticBackupStatus(statusLine string) (error, resticBackupStatusMessage) {
+	var statusMsg resticBackupStatusMessage
+	err := json.Unmarshal([]byte(statusLine), &statusMsg)
+	if err != nil && statusMsg.MessageType != "status" {
+		return errors.New("message is not of type status"), resticBackupStatusMessage{}
+	}
+	return err, statusMsg
+}
+
+func parseResticBackupError(errorLine string) (error, resticBackupErrorMessage) {
+	var errorMsg resticBackupErrorMessage
+	err := json.Unmarshal([]byte(errorLine), &errorMsg)
+	if err != nil && errorMsg.MessageType != "error" {
+		return errors.New("message is not of type error"), resticBackupErrorMessage{}
+	}
+	return err, errorMsg
+}
+
+func FormatResticBackupSummary(backupMsg resticBackupSummaryMessage) []string {
 	return []string{
 		fmt.Sprintf("Restic backup successful in %.02fs, processing %d files (%s bytes), adding %s bytes (%s compressed) to the backup.",
 			backupMsg.TimeTaken,
@@ -65,22 +140,108 @@ func FormatResticBackupSummary(backupMsg ResticBackupSummaryMessage) []string {
 		)}
 }
 
-type ResticForgetSnapshotObject struct {
+func runResticBackup(logger zerolog.Logger, cmd exec.Cmd, quiet bool) (error, resticBackupSummaryMessage) {
+	if !quiet {
+		cmd.Env = append(os.Environ(), "RESTIC_PROGRESS_FPS=0.1666")
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err, resticBackupSummaryMessage{}
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err, resticBackupSummaryMessage{}
+	}
+
+	if err := cmd.Start(); err != nil {
+		return err, resticBackupSummaryMessage{}
+	}
+
+	var summaryMessage resticBackupSummaryMessage
+	var errorMessage string
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		Stream(logger, stdout, func(line string) {
+			if isResticMessageType(line, "summary") {
+				err, summaryMessage = parseResticBackupSummary(line)
+				if err != nil {
+					logger.Err(err).Msg("An error occured while parsing restic summary message")
+					return
+				}
+			}
+			if isResticMessageType(line, "status") && !quiet {
+				err, statusMessage := parseResticBackupStatus(line)
+				if err != nil {
+					logger.Err(err).Msg("An error occured while parsing restic summary message")
+					return
+				}
+				var elapsedStr, remainingStr string
+				elapsed, err := time.ParseDuration(fmt.Sprintf("%ds", statusMessage.SecondsElapsed))
+				if err != nil {
+					elapsedStr = "??"
+				} else {
+					elapsedStr = elapsed.String()
+				}
+				remaining, err := time.ParseDuration(fmt.Sprintf("%ds", statusMessage.SecondsRemaining))
+				if err != nil {
+					remainingStr = "??"
+				} else {
+					remainingStr = remaining.String()
+				}
+				logger.Info().Msgf("Restic backup progress: %.02f%%, %s elapsed, %s remaining", statusMessage.PercentDone*100, elapsedStr, remainingStr)
+			}
+		})
+	})
+	wg.Go(func() {
+		Stream(logger, stderr, func(line string) {
+			if isResticMessageType(line, "exit_error") {
+				err, exitError := parseResticExitError(line)
+				if err != nil {
+					logger.Err(err).Msg("An error occured while parsing restic exit error message")
+					return
+				}
+				errorMessage = exitError.Message
+				return
+			}
+			if isResticMessageType(line, "error") {
+				err, message := parseResticBackupError(line)
+				if err != nil {
+					logger.Err(err).Msg("An error occurred while parsing restic error message")
+					return
+				}
+				logger.Error().Str("errorMessage", message.Error.Message).Str("item", message.Item).Str("during", message.During).Msg("Restic reported an error:")
+			}
+		})
+	})
+	wg.Wait()
+	if err := cmd.Wait(); err != nil {
+		exit_error := &exec.ExitError{}
+		if errors.As(err, &exit_error) {
+			return fmt.Errorf("restic exited with non-zero exit code: %d (%s)", exit_error.ExitCode(), errorMessage), resticBackupSummaryMessage{}
+		}
+		return err, resticBackupSummaryMessage{}
+	}
+
+	return nil, summaryMessage
+}
+
+type resticForgetSnapshotObject struct {
 	ID string
 }
 
-type ResticForgetOutputMessage struct {
-	Keep   []ResticForgetSnapshotObject
-	Remove []ResticForgetSnapshotObject
+type resticForgetOutputMessage struct {
+	Keep   []resticForgetSnapshotObject
+	Remove []resticForgetSnapshotObject
 }
 
-func ParseResticForgetOutput(output string) (error, []ResticForgetOutputMessage) {
-	var forgetMessage []ResticForgetOutputMessage
+func parseResticForgetOutput(output string) (error, []resticForgetOutputMessage) {
+	var forgetMessage []resticForgetOutputMessage
 	err := json.Unmarshal([]byte(output), &forgetMessage)
 	return err, forgetMessage
 }
 
-func FormatResticForgetOutput(forgetMessage []ResticForgetOutputMessage) string {
+func formatResticForgetOutput(forgetMessage []resticForgetOutputMessage) string {
 	keep, remove := 0, 0
 	for _, m := range forgetMessage {
 		keep += len(m.Keep)
@@ -89,20 +250,20 @@ func FormatResticForgetOutput(forgetMessage []ResticForgetOutputMessage) string 
 	return fmt.Sprintf("Restic forget was successful: %d snapshots are kept, %d snapshots are removed", keep, remove)
 }
 
-type ResticCheckSummaryMessage struct {
+type resticCheckSummaryMessage struct {
 	NumErrors          int64    `json:"num_errors"`
 	BrokenPacks        []string `json:"broken_packs"`
 	SuggestRepairIndex bool     `json:"suggest_repair_index"`
 	SuggestPrune       bool     `json:"suggest_prune"`
 }
 
-func ParseResticCheckOutput(output string) (error, ResticCheckSummaryMessage) {
-	var checkMessage ResticCheckSummaryMessage
+func parseResticCheckOutput(output string) (error, resticCheckSummaryMessage) {
+	var checkMessage resticCheckSummaryMessage
 	err := json.Unmarshal([]byte(output), &checkMessage)
 	return err, checkMessage
 }
 
-func FormatResticCheckOutput(checkMessage ResticCheckSummaryMessage) (string, bool) {
+func formatResticCheckOutput(checkMessage resticCheckSummaryMessage) (string, bool) {
 	shouldWarn := checkMessage.NumErrors > 0 || len(checkMessage.BrokenPacks) > 0 || checkMessage.SuggestRepairIndex || checkMessage.SuggestPrune
 	appendix := ""
 	if checkMessage.SuggestRepairIndex {
@@ -178,29 +339,26 @@ func (handler ResticHandler) Execute() (error, map[string]string) {
 		}
 		backup_command := exec.Command(binary, backup_arguments...)
 		handler.logger.Debug().Strs("cmd", backup_command.Args).Msgf("Executing backup command")
-		output, err := backup_command.CombinedOutput()
+
+		err, summary := runResticBackup(handler.logger, *backup_command, !handler.config.Backup.ShowProgress)
 		if err != nil {
-			return FormatExitError(err, "failed to run restic backup", output), make(map[string]string, 0)
-		}
-		err, backup_message := ParseResticBackupSummary(ExtractLastLine(output))
-		if err != nil {
-			log.Warn().Msg("could not parse restic backup result message")
+			handler.logger.Err(err).Msgf("Failed to run restic backup:")
 		} else {
-			for _, line := range FormatResticBackupSummary(backup_message) {
+			for _, line := range FormatResticBackupSummary(summary) {
 				log.Info().Msg(line)
 			}
 
-			data["backup.files_new"] = strconv.Itoa(backup_message.FilesNew)
-			data["backup.files_changed"] = strconv.Itoa(backup_message.FilesChanged)
-			data["backup.files_unmodified"] = strconv.Itoa(backup_message.FilesUnmodified)
-			data["backup.dirs_new"] = strconv.Itoa(backup_message.DirsNew)
-			data["backup.dirs_changed"] = strconv.Itoa(backup_message.DirsChanged)
-			data["backup.dirs_unmodified"] = strconv.Itoa(backup_message.DirsUnmodified)
-			data["backup.data_added"] = strconv.FormatUint(backup_message.DataAdded, 10)
-			data["backup.data_compressed_added"] = strconv.FormatUint(backup_message.DataCompressedAdded, 10)
-			data["backup.total_files_processed"] = strconv.FormatUint(backup_message.TotalFilesProcessed, 10)
-			data["backup.total_bytes_processed"] = strconv.FormatUint(backup_message.TotalBytesProcessed, 10)
-			data["backup.time_taken"] = strconv.FormatFloat(backup_message.TimeTaken, 'f', 2, 64)
+			data["backup.files_new"] = strconv.Itoa(summary.FilesNew)
+			data["backup.files_changed"] = strconv.Itoa(summary.FilesChanged)
+			data["backup.files_unmodified"] = strconv.Itoa(summary.FilesUnmodified)
+			data["backup.dirs_new"] = strconv.Itoa(summary.DirsNew)
+			data["backup.dirs_changed"] = strconv.Itoa(summary.DirsChanged)
+			data["backup.dirs_unmodified"] = strconv.Itoa(summary.DirsUnmodified)
+			data["backup.data_added"] = strconv.FormatUint(summary.DataAdded, 10)
+			data["backup.data_compressed_added"] = strconv.FormatUint(summary.DataCompressedAdded, 10)
+			data["backup.total_files_processed"] = strconv.FormatUint(summary.TotalFilesProcessed, 10)
+			data["backup.total_bytes_processed"] = strconv.FormatUint(summary.TotalBytesProcessed, 10)
+			data["backup.time_taken"] = strconv.FormatFloat(summary.TimeTaken, 'f', 2, 64)
 		}
 	}
 
@@ -235,11 +393,11 @@ func (handler ResticHandler) Execute() (error, map[string]string) {
 		if err != nil {
 			return FormatExitError(err, "failed to run restic forget", output), make(map[string]string, 0)
 		}
-		err, forget_message := ParseResticForgetOutput(ExtractLastLine(output))
+		err, forget_message := parseResticForgetOutput(ExtractLastLine(output))
 		if err != nil {
 			log.Warn().Msg("could not parse restic forget result message")
 		} else {
-			log.Info().Msg(FormatResticForgetOutput(forget_message))
+			log.Info().Msg(formatResticForgetOutput(forget_message))
 
 			keep, remove := 0, 0
 			for _, m := range forget_message {
@@ -272,11 +430,11 @@ func (handler ResticHandler) Execute() (error, map[string]string) {
 		if err != nil {
 			return FormatExitError(err, "failed to run restic check", output), make(map[string]string, 0)
 		}
-		err, check_message := ParseResticCheckOutput(ExtractLastLine(output))
+		err, check_message := parseResticCheckOutput(ExtractLastLine(output))
 		if err != nil {
 			log.Warn().Msg("could not parse restic check result message")
 		} else {
-			msg, shouldWarn := FormatResticCheckOutput(check_message)
+			msg, shouldWarn := formatResticCheckOutput(check_message)
 			if shouldWarn {
 				log.Warn().Msg(msg)
 			} else {

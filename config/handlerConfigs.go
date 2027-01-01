@@ -15,9 +15,10 @@ type SamuraiHandlerBase struct {
 }
 
 type SamuraiResticHandlerBackup struct {
-	RunBackup bool `toml:"run_backup"`
-	Include   []string
-	Exclude   []string
+	RunBackup    bool `toml:"run_backup"`
+	ShowProgress bool `toml:"show_progress"`
+	Include      []string
+	Exclude      []string
 }
 
 type SamuraiResticHandlerForget struct {
