@@ -5,6 +5,7 @@ import (
 	"c0dermo/backup-samurai/handlers"
 	"c0dermo/backup-samurai/lib"
 	"c0dermo/backup-samurai/notifiers"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -148,7 +149,12 @@ func main() {
 					log.Info().Type("errorType", err).Msgf("An error occured but was ignored while handling %s:", n.String())
 					ignoredFails = append(ignoredFails, n.String())
 				}
-				log.Err(err).Type("errorType", err).Msgf("An error occurred while handling %s:", n.String())
+				handledError := &lib.HandledHandlerError{}
+				if errors.As(err, &handledError) {
+					log.Error().Msgf("An error occured while handling %s: %s", n.String(), handledError.Message)
+				} else {
+					log.Err(err).Type("errorType", err).Msgf("An error occurred while handling %s:", n.String())
+				}
 				failedSteps = append(failedSteps, n.String())
 			} else {
 				successfulSteps[n.String()] = data
